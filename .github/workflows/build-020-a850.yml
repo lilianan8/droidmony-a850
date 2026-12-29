@@ -1,4 +1,4 @@
-name: Build Droidmony 0.2.0 Fused APK (Official 0.2.0 + Adreno 850v2 + Auto 120Hz)
+name: Build Droidmony 0.2.0 Full APK (Official 0.2.0 + Adreno 850v2 + Auto 120Hz + Sensor + GPS)
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build Droidmony 0.2.0 + Adreno 850v2 Optimized APK
+    name: Build Droidmony 0.2.0 + Adreno 850v2 + Sensor + GPS APK
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
@@ -58,17 +58,678 @@ jobs:
           git -C "$RUNNER_TEMP/bt" fetch -q --depth 1 origin 89aedf49306f7e71f028bf8224e3f29b5c971442
           git -C "$RUNNER_TEMP/bt" checkout -q 89aedf49306f7e71f028bf8224e3f29b5c971442
 
-      - name: Apply Honor 120Hz lock, low-latency frame pacing, ADPF, blur & version patches
+      - name: Apply performance, Auto 120Hz HGM, Motion Sensor & GPS/GNSS patches
         working-directory: ${{ runner.temp }}/droidmony
         run: |
           python3 - <<'PY'
+          import json, textwrap
           from pathlib import Path
 
-          # 1. Main.java: set preferredDisplayModeId to the 120Hz mode (same resolution, <= 125Hz)
+          # ---- 0. Protocol headers (disp.h, sensor.h, gnss.h) ----
+          dh = Path("protocol/disp.h")
+          ds = dh.read_text()
+          old_enum = "D_VIBRATOR, D_LIGHT };"
+          new_enum = "D_VIBRATOR, D_LIGHT, D_SENSOR, D_GNSS };"
+          assert ds.count(old_enum) == 1, "disp.h D_LIGHT anchor missing"
+          dh.write_text(ds.replace(old_enum, new_enum, 1))
+
+          Path("protocol/sensor.h").write_text(
+              "// Motion sensors bridge over MSHDISP (D_SENSOR): HarmonyOS libhdi_sensor_impl.z.so <-> Android SensorManager\n"
+              "#pragma once\n"
+              "#include \"disp.h\"\n"
+              "enum { SEN_CLEAR=0, SEN_ENABLE=1, SEN_DISABLE=2, SEN_RATE=3 };\n"
+              "struct SenCmd { u32 op; int ohos_type; u32 period_us; };\n"
+              "struct SenEvt { int ohos_type; int count; i64_ ts_ns; float v[6]; };\n"
+          )
+
+          Path("protocol/gnss.h").write_text(
+              "// GPS/GNSS bridge over MSHDISP (D_GNSS): HarmonyOS vendorGnssAdapter.so <-> Android LocationManager\n"
+              "#pragma once\n"
+              "#include \"disp.h\"\n"
+              "enum { GNSS_STOP=0, GNSS_START=1 };\n"
+              "struct GnssCmd { u32 op; u32 interval_ms; };\n"
+              "struct GnssFix {\n"
+              "  u32 validity, pad;\n"
+              "  double lat, lon, alt;\n"
+              "  float speed, bearing, h_acc, v_acc, s_acc, b_acc;\n"
+              "  i64_ time_ms;\n"
+              "  u64 boot_ns;\n"
+              "};\n"
+          )
+
+          # ---- 1. HarmonyOS Motion Sensor VDI driver (drivers/sensor/sensor.cc -> libhdi_sensor_impl.z.so) ----
+          Path("drivers/sensor").mkdir(parents=True, exist_ok=True)
+          Path("drivers/sensor/sensor.cc").write_text(textwrap.dedent(r'''
+            // Motion sensors: replaces /vendor/lib64/libhdi_sensor_impl.z.so loaded by libsensor_interface_service_3.1.z.so via HdfLoadVdi.
+            // Struct layouts & vtable slots verified directly against HarmonyOS 7 libsensor_interface_service_3.1.z.so.
+            #include "link.h"
+            #include "ohos.h"
+            #include "sensor.h"
+            #define LOG(l,...) HiLogPrint(3,l,0xD001400,"mshsen",__VA_ARGS__)
+            enum { OK=0, FAIL=-1 };
+
+            struct Str {
+              u8 b[24];
+              void set(const char*s){
+                memset(b,0,24);
+                size_t n=strlen(s);
+                if(n>22)n=22;
+                b[0]=(u8)(n<<1);
+                memcpy(b+1,s,n);
+              }
+            };
+            static_assert(sizeof(Str)==24);
+
+            struct DeviceSensorInfo {
+              int32_t deviceId, sensorType, sensorId, location;
+            };
+            static_assert(sizeof(DeviceSensorInfo)==16);
+
+            struct HdfSensorInformationVdi {
+              Str sensorName, vendorName, firmwareVersion, hardwareVersion;
+              int32_t sensorTypeId;
+              int32_t sensorId;
+              DeviceSensorInfo handle;
+              float maxRange, accuracy, power;
+              int32_t _pad84;
+              int64_t minDelay, maxDelay;
+              uint32_t fifoMaxEventCount, reserved;
+            };
+            static_assert(sizeof(HdfSensorInformationVdi)==0xa0);
+            static_assert(offsetof(HdfSensorInformationVdi, handle)==0x68);
+            static_assert(offsetof(HdfSensorInformationVdi, maxRange)==0x78);
+            static_assert(offsetof(HdfSensorInformationVdi, minDelay)==0x88);
+            static_assert(offsetof(HdfSensorInformationVdi, fifoMaxEventCount)==0x98);
+
+            struct HdfSensorEventsVdi {
+              int32_t sensorId;
+              int32_t _pad04;
+              DeviceSensorInfo devInfo;
+              int32_t version;
+              int32_t _pad1c;
+              int64_t timestamp;
+              uint32_t option;
+              int32_t mode;
+              Vec<u8> data;
+              uint32_t dataLen;
+              uint32_t _pad4c;
+            };
+            static_assert(offsetof(HdfSensorEventsVdi, devInfo)==0x08);
+            static_assert(offsetof(HdfSensorEventsVdi, version)==0x18);
+            static_assert(offsetof(HdfSensorEventsVdi, timestamp)==0x20);
+            static_assert(offsetof(HdfSensorEventsVdi, option)==0x28);
+            static_assert(offsetof(HdfSensorEventsVdi, mode)==0x2c);
+            static_assert(offsetof(HdfSensorEventsVdi, data)==0x30);
+            static_assert(offsetof(HdfSensorEventsVdi, dataLen)==0x48);
+
+            struct Sptr { void*p; };
+            using OnDataVdiFn = int32_t(*)(void*, const HdfSensorEventsVdi&);
+
+            struct SensorSpec {
+              int32_t type;
+              const char*name;
+              float maxRange, accuracy, power;
+              int64_t minDelay, maxDelay;
+            };
+
+            static const SensorSpec SPECS[] = {
+              {   1, "msh accelerometer",  78.45f, 0.001f, 0.2f,   5000, 1000000 },
+              {   2, "msh gyroscope",      34.90f, 0.001f, 0.5f,   5000, 1000000 },
+              {   5, "msh ambient light", 65535.f, 1.000f, 0.1f, 100000, 1000000 },
+              {   6, "msh magnetic field", 4912.f, 0.010f, 0.5f,  10000, 1000000 },
+              {   8, "msh barometer",      1100.f, 0.010f, 0.1f,  20000, 1000000 },
+              {  12, "msh proximity",       5.00f, 1.000f, 0.1f, 100000, 1000000 },
+              { 256, "msh orientation",   360.00f, 0.100f, 0.5f,   5000, 1000000 },
+              { 257, "msh gravity",        19.62f, 0.001f, 0.2f,   5000, 1000000 },
+              { 258, "msh linear accel",   78.45f, 0.001f, 0.2f,   5000, 1000000 },
+              { 259, "msh rot vector",      1.00f, 0.001f, 0.5f,   5000, 1000000 },
+              { 261, "msh mag uncal",      4912.f, 0.010f, 0.5f,  10000, 1000000 },
+              { 262, "msh game rotvec",     1.00f, 0.001f, 0.5f,   5000, 1000000 },
+              { 263, "msh gyro uncal",     34.90f, 0.001f, 0.5f,   5000, 1000000 },
+              { 277, "msh geo rotvec",      1.00f, 0.001f, 0.5f,  10000, 1000000 },
+              { 281, "msh accel uncal",    78.45f, 0.001f, 0.2f,   5000, 1000000 },
+            };
+            static constexpr int NSPECS = (int)(sizeof(SPECS)/sizeof(SPECS[0]));
+
+            static int spec_idx(int32_t t){
+              for(int i=0;i<NSPECS;i++)if(SPECS[i].type==t)return i;
+              return -1;
+            }
+
+            static pthread_mutex_t g_sock_m = PTHREAD_MUTEX_INITIALIZER;
+            static pthread_mutex_t g_cb_m   = PTHREAD_MUTEX_INITIALIZER;
+            static int g_fd = -1;
+            static bool g_reader_on = false;
+            static bool g_enabled[NSPECS];
+            static u32 g_period[NSPECS];
+            struct CbEntry { int32_t group; void*cb; };
+            static CbEntry g_cbs[16];
+
+            static int sen_connect(){
+              int s=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
+              if(s<0)return -1;
+              sockaddr_un u; memset(&u,0,sizeof u);
+              u.sun_family=AF_UNIX; strcpy(u.sun_path,MSHDISP);
+              int cr;
+              do cr=connect(s,(sockaddr*)&u,offsetof(sockaddr_un,sun_path)+strlen(MSHDISP)+1); while(cr<0&&errno==EINTR);
+              if(cr){ close(s); return -1; }
+              DMsg m; memset(&m,0,D_HEAD); m.type=D_SENSOR;
+              ssize_t sr;
+              do sr=send(s,&m,D_HEAD,MSG_NOSIGNAL); while(sr<0&&errno==EINTR);
+              if(sr!=(ssize_t)D_HEAD){ close(s); return -1; }
+              return s;
+            }
+
+            static void*sen_reader(void*){
+              for(;;){
+                int fd;
+                pthread_mutex_lock(&g_sock_m);
+                fd=g_fd;
+                pthread_mutex_unlock(&g_sock_m);
+                if(fd<0){ usleep(50000); continue; }
+                SenEvt ev;
+                ssize_t r;
+                do r=recv(fd,&ev,sizeof ev,0); while(r<0&&errno==EINTR);
+                if(r<(ssize_t)sizeof ev){
+                  pthread_mutex_lock(&g_sock_m);
+                  if(g_fd==fd){ close(g_fd); g_fd=-1; }
+                  pthread_mutex_unlock(&g_sock_m);
+                  usleep(100000);
+                  continue;
+                }
+                if(ev.count<1||ev.count>6)continue;
+                u8 raw[24];
+                u32 dlen=(u32)ev.count*4u;
+                memcpy(raw,ev.v,dlen);
+                HdfSensorEventsVdi vdi;
+                memset(&vdi,0,sizeof vdi);
+                vdi.sensorId=ev.ohos_type;
+                vdi.devInfo={-1,ev.ohos_type,0,1};
+                vdi.version=1;
+                vdi.timestamp=ev.ts_ns;
+                vdi.option=3;
+                vdi.mode=1;
+                vdi.data.b=raw; vdi.data.e=raw+dlen; vdi.data.c=raw+sizeof(raw);
+                vdi.dataLen=dlen;
+                pthread_mutex_lock(&g_cb_m);
+                for(int i=0;i<16;i++){
+                  if(g_cbs[i].cb){
+                    void**vt=*(void***)g_cbs[i].cb;
+                    ((OnDataVdiFn)vt[2])(g_cbs[i].cb,vdi);
+                  }
+                }
+                pthread_mutex_unlock(&g_cb_m);
+              }
+              return nullptr;
+            }
+
+            static bool sen_send_locked(const SenCmd&c){
+              for(int tries=0;tries<2;tries++){
+                if(g_fd<0){
+                  g_fd=sen_connect();
+                  if(g_fd>=0&&!g_reader_on){
+                    g_reader_on=true;
+                    pthread_t t;
+                    if(!pthread_create(&t,nullptr,sen_reader,nullptr))pthread_detach(t);
+                  }
+                  if(g_fd>=0){
+                    for(int i=0;i<NSPECS;i++){
+                      if(g_enabled[i]&&SPECS[i].type!=c.ohos_type){
+                        SenCmd rc={SEN_ENABLE,SPECS[i].type,g_period[i]?g_period[i]:20000u};
+                        send(g_fd,&rc,sizeof rc,MSG_NOSIGNAL);
+                      }
+                    }
+                  }
+                }
+                if(g_fd<0)return false;
+                ssize_t r;
+                do r=send(g_fd,&c,sizeof c,MSG_NOSIGNAL); while(r<0&&errno==EINTR);
+                if(r==(ssize_t)sizeof c)return true;
+                close(g_fd); g_fd=-1;
+              }
+              return false;
+            }
+
+            static u32 clamp_us(int64_t ns){
+              int64_t us=ns>=1000000?ns/1000:(ns>0?ns:20000);
+              if(us<5000)us=5000;
+              if(us>1000000)us=1000000;
+              return (u32)us;
+            }
+
+            struct SensorVdi {
+              virtual ~SensorVdi(){
+                pthread_mutex_lock(&g_sock_m);
+                if(g_fd>=0){
+                  SenCmd c={SEN_CLEAR,0,0};
+                  send(g_fd,&c,sizeof c,MSG_NOSIGNAL);
+                  close(g_fd); g_fd=-1;
+                }
+                pthread_mutex_unlock(&g_sock_m);
+              }
+              virtual int32_t Init(){
+                for(int i=0;i<NSPECS;i++)if(!g_period[i])g_period[i]=20000;
+                LOG(4,"sensor VDI initialized (%d sensors)",NSPECS);
+                return OK;
+              }
+              virtual int32_t GetAllSensorInfo(Vec<HdfSensorInformationVdi>&info){
+                info.resize(NSPECS);
+                for(int i=0;i<NSPECS;i++){
+                  HdfSensorInformationVdi&s=info.b[i];
+                  memset(&s,0,sizeof s);
+                  s.sensorName.set(SPECS[i].name);
+                  s.vendorName.set("Android");
+                  s.firmwareVersion.set("1.0");
+                  s.hardwareVersion.set("1.0");
+                  s.sensorTypeId=SPECS[i].type;
+                  s.sensorId=SPECS[i].type;
+                  s.handle={-1,SPECS[i].type,0,1};
+                  s.maxRange=SPECS[i].maxRange;
+                  s.accuracy=SPECS[i].accuracy;
+                  s.power=SPECS[i].power;
+                  s.minDelay=SPECS[i].minDelay;
+                  s.maxDelay=SPECS[i].maxDelay;
+                  s.fifoMaxEventCount=0;
+                  s.reserved=0;
+                }
+                return OK;
+              }
+              virtual int32_t Enable(int32_t sensorId){
+                int i=spec_idx(sensorId);
+                if(i<0)return FAIL;
+                pthread_mutex_lock(&g_sock_m);
+                g_enabled[i]=true;
+                u32 us=g_period[i]?g_period[i]:20000u;
+                SenCmd c={SEN_ENABLE,sensorId,us};
+                bool ok=sen_send_locked(c);
+                pthread_mutex_unlock(&g_sock_m);
+                return ok?OK:FAIL;
+              }
+              virtual int32_t Disable(int32_t sensorId){
+                int i=spec_idx(sensorId);
+                if(i<0)return OK;
+                pthread_mutex_lock(&g_sock_m);
+                g_enabled[i]=false;
+                SenCmd c={SEN_DISABLE,sensorId,0};
+                if(g_fd>=0)sen_send_locked(c);
+                pthread_mutex_unlock(&g_sock_m);
+                return OK;
+              }
+              virtual int32_t SetBatch(int32_t sensorId,int64_t samplingInterval,int64_t){
+                int i=spec_idx(sensorId);
+                if(i<0)return OK;
+                u32 us=clamp_us(samplingInterval);
+                pthread_mutex_lock(&g_sock_m);
+                g_period[i]=us;
+                if(g_enabled[i]){
+                  SenCmd c={SEN_RATE,sensorId,us};
+                  sen_send_locked(c);
+                }
+                pthread_mutex_unlock(&g_sock_m);
+                return OK;
+              }
+              virtual int32_t SetMode(int32_t,int32_t){ return OK; }
+              virtual int32_t SetOption(int32_t,uint32_t){ return OK; }
+              virtual int32_t Register(int32_t groupId,const Sptr&cb){
+                if(!cb.p)return FAIL;
+                pthread_mutex_lock(&g_cb_m);
+                int free_i=-1;
+                for(int i=0;i<16;i++){
+                  if(g_cbs[i].cb==cb.p){ g_cbs[i].group=groupId; free_i=-2; break; }
+                  if(!g_cbs[i].cb&&free_i<0)free_i=i;
+                }
+                if(free_i>=0)g_cbs[free_i]={groupId,cb.p};
+                pthread_mutex_unlock(&g_cb_m);
+                return OK;
+              }
+              virtual int32_t Unregister(int32_t,const Sptr&cb){
+                pthread_mutex_lock(&g_cb_m);
+                for(int i=0;i<16;i++)if(g_cbs[i].cb==cb.p)g_cbs[i]={0,nullptr};
+                pthread_mutex_unlock(&g_cb_m);
+                return OK;
+              }
+              virtual int32_t SetSaBatch(int32_t sensorId,int64_t s,int64_t r){ return SetBatch(sensorId,s,r); }
+              // V3_0 virtuals (exact order from isensor_interface_vdi.h lines 176..221)
+              virtual int32_t GetDeviceSensorInfo(int32_t,Vec<HdfSensorInformationVdi>&info){ return GetAllSensorInfo(info); }
+              virtual int32_t GetSdcSensorInfo(Vec<u8>&sdc){ sdc.e=sdc.b; return OK; }
+              virtual int32_t Enable(DeviceSensorInfo h){ return Enable(h.sensorType); }
+              virtual int32_t Disable(DeviceSensorInfo h){ return Disable(h.sensorType); }
+              virtual int32_t SetBatch(DeviceSensorInfo h,int64_t s,int64_t r){ return SetBatch(h.sensorType,s,r); }
+              virtual int32_t SetMode(DeviceSensorInfo h,int32_t m){ return SetMode(h.sensorType,m); }
+              virtual int32_t SetOption(DeviceSensorInfo h,uint32_t o){ return SetOption(h.sensorType,o); }
+              virtual int32_t RegSensorPlugCallBack(const Sptr&){ return OK; }
+              virtual int32_t UnRegSensorPlugCallBack(const Sptr&){ return OK; }
+              virtual int32_t SetSaBatch(DeviceSensorInfo h,int64_t s,int64_t r){ return SetBatch(h.sensorType,s,r); }
+            };
+
+            struct HdfVdiBase {
+              uint32_t moduleVersion;
+              const char*moduleName;
+              int (*CreateVdiInstance)(HdfVdiBase*);
+              int (*DestoryVdiInstance)(HdfVdiBase*);
+            };
+            struct VdiWrapperSensor { HdfVdiBase base; SensorVdi*sensorModule; };
+
+            static int vdi_create(HdfVdiBase*b){
+              if(!b)return FAIL;
+              auto*w=(VdiWrapperSensor*)b;
+              if(!w->sensorModule)w->sensorModule=new SensorVdi;
+              return w->sensorModule?OK:FAIL;
+            }
+            static int vdi_destroy(HdfVdiBase*b){
+              if(!b)return FAIL;
+              auto*w=(VdiWrapperSensor*)b;
+              delete w->sensorModule;
+              w->sensorModule=nullptr;
+              return OK;
+            }
+
+            static VdiWrapperSensor g_vdi={{1,"sensor_service",vdi_create,vdi_destroy},nullptr};
+            EXPORT HdfVdiBase*hdfVdiDesc=&g_vdi.base;
+          ''').lstrip("\n"))
+
+          # ---- 2. HarmonyOS GNSS vendor adapter (drivers/gnss/gnss.cc -> vendorGnssAdapter.so) ----
+          Path("drivers/gnss").mkdir(parents=True, exist_ok=True)
+          Path("drivers/gnss/gnss.cc").write_text(textwrap.dedent(r'''
+            // GPS/GNSS: provides /vendor/lib64/vendorGnssAdapter.so loaded by libgnss_interface_service_2.0.z.so.
+            // Struct layouts & symbol name verified directly against HarmonyOS 7 libgnss_interface_service_2.0.z.so.
+            #include "link.h"
+            #include "ohos.h"
+            #include "gnss.h"
+            #define LOG(l,...) HiLogPrint(3,l,0xD001400,"mshgnss",__VA_ARGS__)
+
+            // Satisfy libgnss_interface_service_2.0.z.so cross-DSO CFI (__cfi_slowpath)
+            EXPORT void __cfi_check(uint64_t, void*, void*) {}
+
+            struct GnssLocation {
+              size_t size;
+              uint32_t fieldValidity;
+              double latitude, longitude, altitude;
+              float speed, bearing, horizontalAccuracy, verticalAccuracy, speedAccuracy, bearingAccuracy;
+              int64_t timeForFix;
+              uint64_t timeSinceBoot, timeUncertainty;
+            };
+            static_assert(sizeof(GnssLocation)==0x58);
+            static_assert(offsetof(GnssLocation, fieldValidity)==0x08);
+            static_assert(offsetof(GnssLocation, latitude)==0x10);
+            static_assert(offsetof(GnssLocation, altitude)==0x20);
+            static_assert(offsetof(GnssLocation, speed)==0x28);
+            static_assert(offsetof(GnssLocation, timeForFix)==0x40);
+            static_assert(offsetof(GnssLocation, timeUncertainty)==0x50);
+
+            struct GnssBasicConfigPara { size_t size; uint32_t minInterval; int gnssMode; };
+            struct GnssCachingConfig { size_t size; uint32_t interval; bool fifoFullNotify; };
+            struct GnssConfigParameter {
+              size_t size;
+              uint32_t startCategory;
+              union { GnssBasicConfigPara gnssBasicConfig; GnssCachingConfig gnssCacheConfig; } u;
+            };
+
+            struct GnssBasicCallbackIfaces {
+              size_t size;
+              void (*locationUpdate)(GnssLocation*);
+              void (*gnssWorkingStatusUpdate)(uint16_t*);
+              void (*satelliteStatusUpdate)(void*);
+              void (*nmeaUpdate)(int64_t,const char*,int);
+              void (*capabilitiesUpdate)(uint32_t);
+              void (*requestRefInfo)(int);
+              void (*requestExtendedEphemeris)(void);
+            };
+            struct GnssCacheCallbackIfaces {
+              size_t size;
+              void (*cachedLocationUpdate)(const GnssLocation**,size_t);
+            };
+            struct GnssCallbackStruct {
+              size_t size;
+              GnssBasicCallbackIfaces gnssCallback;
+              GnssCacheCallbackIfaces gnssCacheCallback;
+            };
+            static_assert(sizeof(GnssCallbackStruct)==0x58);
+
+            struct GnssVendorIface {
+              size_t size;
+              int (*enableGnss)(GnssCallbackStruct*);
+              int (*disableGnss)(void);
+              int (*startGnss)(uint32_t);
+              int (*stopGnss)(uint32_t);
+              int (*injectsGnssReferenceInfo)(int,void*);
+              int (*setGnssConfigPara)(GnssConfigParameter*);
+              void (*removeAuxiliaryData)(uint16_t);
+              int (*injectExtendedEphemeris)(char*,int);
+              int (*getCachedLocationsSize)(void);
+              void (*flushCachedGnssLocations)(void);
+              const void* (*getGnssModuleIface)(int);
+            };
+
+            struct GnssVendorDevice {
+              size_t size;
+              const GnssVendorIface* (*getGnssInterface)(void);
+            };
+
+            static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER;
+            static GnssCallbackStruct g_cb;
+            static bool g_has_cb = false;
+            static int g_fd = -1;
+            static bool g_reader_on = false;
+            static u32 g_interval_ms = 1000;
+
+            static int gnss_connect(){
+              int s=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
+              if(s<0)return -1;
+              sockaddr_un u; memset(&u,0,sizeof u);
+              u.sun_family=AF_UNIX; strcpy(u.sun_path,MSHDISP);
+              int cr;
+              do cr=connect(s,(sockaddr*)&u,offsetof(sockaddr_un,sun_path)+strlen(MSHDISP)+1); while(cr<0&&errno==EINTR);
+              if(cr){ close(s); return -1; }
+              DMsg m; memset(&m,0,D_HEAD); m.type=D_GNSS;
+              ssize_t sr;
+              do sr=send(s,&m,D_HEAD,MSG_NOSIGNAL); while(sr<0&&errno==EINTR);
+              if(sr!=(ssize_t)D_HEAD){ close(s); return -1; }
+              return s;
+            }
+
+            static void*gnss_reader(void*){
+              for(;;){
+                int fd;
+                pthread_mutex_lock(&g_m);
+                fd=g_fd;
+                pthread_mutex_unlock(&g_m);
+                if(fd<0){ usleep(100000); continue; }
+                GnssFix fx;
+                ssize_t r;
+                do r=recv(fd,&fx,sizeof fx,0); while(r<0&&errno==EINTR);
+                if(r<(ssize_t)sizeof fx){
+                  pthread_mutex_lock(&g_m);
+                  if(g_fd==fd){ close(g_fd); g_fd=-1; }
+                  pthread_mutex_unlock(&g_m);
+                  usleep(200000);
+                  continue;
+                }
+                GnssLocation loc;
+                memset(&loc,0,sizeof loc);
+                loc.size=sizeof(GnssLocation);
+                loc.fieldValidity=fx.validity;
+                loc.latitude=fx.lat;
+                loc.longitude=fx.lon;
+                loc.altitude=fx.alt;
+                loc.speed=fx.speed;
+                loc.bearing=fx.bearing;
+                loc.horizontalAccuracy=fx.h_acc;
+                loc.verticalAccuracy=fx.v_acc;
+                loc.speedAccuracy=fx.s_acc;
+                loc.bearingAccuracy=fx.b_acc;
+                loc.timeForFix=fx.time_ms;
+                loc.timeSinceBoot=fx.boot_ns;
+                loc.timeUncertainty=0;
+                void (*fn)(GnssLocation*)=nullptr;
+                pthread_mutex_lock(&g_m);
+                if(g_has_cb)fn=g_cb.gnssCallback.locationUpdate;
+                pthread_mutex_unlock(&g_m);
+                if(fn)fn(&loc);
+              }
+              return nullptr;
+            }
+
+            static bool gnss_send_locked(const GnssCmd&c){
+              for(int tries=0;tries<2;tries++){
+                if(g_fd<0){
+                  g_fd=gnss_connect();
+                  if(g_fd>=0&&!g_reader_on){
+                    g_reader_on=true;
+                    pthread_t t;
+                    if(!pthread_create(&t,nullptr,gnss_reader,nullptr))pthread_detach(t);
+                  }
+                }
+                if(g_fd<0)return false;
+                ssize_t r;
+                do r=send(g_fd,&c,sizeof c,MSG_NOSIGNAL); while(r<0&&errno==EINTR);
+                if(r==(ssize_t)sizeof c)return true;
+                close(g_fd); g_fd=-1;
+              }
+              return false;
+            }
+
+            static void notify_status(uint16_t st){
+              void (*fn)(uint16_t*)=nullptr;
+              pthread_mutex_lock(&g_m);
+              if(g_has_cb)fn=g_cb.gnssCallback.gnssWorkingStatusUpdate;
+              pthread_mutex_unlock(&g_m);
+              if(fn)fn(&st);
+            }
+
+            static int g_enable(GnssCallbackStruct*cb){
+              if(!cb)return -1;
+              pthread_mutex_lock(&g_m);
+              g_cb=*cb;
+              g_has_cb=true;
+              void (*cap)(uint32_t)=g_cb.gnssCallback.capabilitiesUpdate;
+              pthread_mutex_unlock(&g_m);
+              LOG(4,"GNSS vendor enabled");
+              if(cap)cap(0x03u);
+              notify_status(3);
+              return 0;
+            }
+
+            static int g_disable(void){
+              pthread_mutex_lock(&g_m);
+              if(g_fd>=0){
+                GnssCmd c={GNSS_STOP,0};
+                send(g_fd,&c,sizeof c,MSG_NOSIGNAL);
+              }
+              pthread_mutex_unlock(&g_m);
+              notify_status(4);
+              pthread_mutex_lock(&g_m);
+              g_has_cb=false;
+              memset(&g_cb,0,sizeof g_cb);
+              pthread_mutex_unlock(&g_m);
+              return 0;
+            }
+
+            static int g_start(uint32_t){
+              pthread_mutex_lock(&g_m);
+              GnssCmd c={GNSS_START,g_interval_ms};
+              bool ok=gnss_send_locked(c);
+              pthread_mutex_unlock(&g_m);
+              LOG(4,"GNSS start (%u ms): %s",g_interval_ms,ok?"ok":"fail");
+              notify_status(1);
+              return 0;
+            }
+
+            static int g_stop(uint32_t){
+              pthread_mutex_lock(&g_m);
+              if(g_fd>=0){
+                GnssCmd c={GNSS_STOP,0};
+                send(g_fd,&c,sizeof c,MSG_NOSIGNAL);
+              }
+              pthread_mutex_unlock(&g_m);
+              notify_status(2);
+              return 0;
+            }
+
+            static int g_inject_ref(int,void*){ return 0; }
+            static int g_set_cfg(GnssConfigParameter*p){
+              if(p&&p->startCategory==1&&p->u.gnssBasicConfig.minInterval>=200){
+                pthread_mutex_lock(&g_m);
+                g_interval_ms=p->u.gnssBasicConfig.minInterval;
+                pthread_mutex_unlock(&g_m);
+              }
+              return 0;
+            }
+            static void g_del_aux(uint16_t){}
+            static int g_inject_eph(char*,int){ return 0; }
+            static int g_cache_sz(void){ return 0; }
+            static void g_flush_cache(void){}
+            static const void*g_mod_iface(int){ return nullptr; }
+
+            static const GnssVendorIface g_iface = {
+              sizeof(GnssVendorIface),
+              g_enable, g_disable, g_start, g_stop,
+              g_inject_ref, g_set_cfg, g_del_aux, g_inject_eph,
+              g_cache_sz, g_flush_cache, g_mod_iface
+            };
+            static const GnssVendorIface*get_gnss_iface(void){ return &g_iface; }
+
+            EXPORT GnssVendorDevice GnssVendorInterface = { sizeof(GnssVendorDevice), get_gnss_iface };
+          ''').lstrip("\n"))
+
+          # ---- 3. drivers/build.sh: compile sensor & gnss drivers ----
+          db = Path("drivers/build.sh")
+          dbs = db.read_text()
+          old_vib = "driver vibrator/vibrator libhdi_vibrator_impl.z.so"
+          new_vib = (
+              "driver vibrator/vibrator libhdi_vibrator_impl.z.so\n"
+              "driver sensor/sensor libhdi_sensor_impl.z.so\n"
+              "driver gnss/gnss vendorGnssAdapter.so"
+          )
+          assert dbs.count(old_vib) == 1, "drivers/build.sh vibrator anchor missing"
+          db.write_text(dbs.replace(old_vib, new_vib, 1))
+
+          # ---- 4. overlay/vendor_etc/init.msh.cfg: add sensor_host (-i 12) & location_host (-i 17) ----
+          ic = Path("overlay/vendor_etc/init.msh.cfg")
+          cfg = json.loads(ic.read_text())
+          cfg["services"].extend([
+              {
+                  "name": "sensor_host",
+                  "path": ["/vendor/bin/hdf_devhost", "-i", "12", "-n", "sensor_host"],
+                  "uid": "sensor_host",
+                  "gid": ["sensor_host", "oeminfo_nvme_server"],
+                  "secon": "u:r:sensor_host:s0"
+              },
+              {
+                  "name": "location_host",
+                  "path": ["/vendor/bin/hdf_devhost", "-i", "17", "-n", "location_host"],
+                  "uid": "location_host",
+                  "gid": ["location_host", "system", "gps"],
+                  "secon": "u:r:location_host:s0"
+              }
+          ])
+          ic.write_text(json.dumps(cfg, indent=1) + "\n")
+
+          # ---- 5. Firmware.kt: guard sensor_host/location_host on PC firmware like vibrator_host ----
+          fw = Path("shared/src/jvmMain/kotlin/Firmware.kt")
+          fws = fw.read_text()
+          old_fw = 'if (s["name"] == "vibrator_host" && f == null) null'
+          new_fw = 'if (s["name"] in setOf("vibrator_host", "sensor_host", "location_host") && f == null) null'
+          assert fws.count(old_fw) == 1, "Firmware.kt vibrator_host guard anchor missing"
+          fw.write_text(fws.replace(old_fw, new_fw, 1))
+
+          # ---- 6. Main.java: Honor 120Hz lock + Auto HGM 120Hz + SensorManager + LocationManager bridges ----
           p = Path("app/src/main/java/moe/n4tsu/ash/Main.java")
           s = p.read_text()
-          old = "p.preferredRefreshRate = 120; w.setAttributes(p);"
-          new = (
+
+          old_nat = "static native int vibNext(int[] out, int cap);"
+          new_nat = (
+              "static native int vibNext(int[] out, int cap);\n"
+              "  static native int senNext(int[] out);\n"
+              "  static native void senPush(int type, long ts, int count, float v0, float v1, float v2, float v3, float v4, float v5);\n"
+              "  static native int gnssNext(int[] out);\n"
+              "  static native void gnssPush(int validity, double lat, double lon, double alt, float speed, float bearing, float hAcc, float vAcc, float sAcc, float bAcc, long timeMs, long bootNs);"
+          )
+          assert s.count(old_nat) == 1, "Main.java vibNext native anchor missing"
+          s = s.replace(old_nat, new_nat, 1)
+
+          old_rr = "p.preferredRefreshRate = 120; w.setAttributes(p);"
+          new_rr = (
               "p.preferredRefreshRate = 120; "
               "{ Display disp = getDisplay(); if (disp != null) { "
               "Display.Mode cur = disp.getMode(), best = cur; "
@@ -79,10 +740,14 @@ jobs:
               "p.preferredDisplayModeId = best.getModeId(); } } "
               "w.setAttributes(p);"
           )
-          assert s.count(old) == 1, "Main.java preferredRefreshRate anchor missing"
-          s = s.replace(old, new, 1)
+          assert s.count(old_rr) == 1, "Main.java preferredRefreshRate anchor missing"
+          s = s.replace(old_rr, new_rr, 1)
 
-          # 1b. Main.java: auto-lock HarmonyOS HGM policy to 120 FPS on boot (keeps pristine backup in base/)
+          old_vs = "    vibStart();\n    go(); }"
+          new_vs = "    vibStart();\n    senStart();\n    gnssStart();\n    go(); }"
+          assert s.count(old_vs) == 1, "Main.java vibStart call anchor missing"
+          s = s.replace(old_vs, new_vs, 1)
+
           old_hgm = (
               'f = new File(root, "sys_prod/etc/audio/audio_volume_config.xml"); '
               'if (f.exists()) { String was = Store.read(f), now = was.replaceAll('
@@ -106,15 +771,189 @@ jobs:
               'if (!now.equals(was)) put(f, now); } }'
           )
           assert s.count(old_hgm) == 1, "Main.java screen() HGM anchor missing"
-          p.write_text(s.replace(old_hgm, new_hgm, 1))
+          s = s.replace(old_hgm, new_hgm, 1)
 
-          # 2. native/screen.cc:
-          #    - FIXED_SOURCE (1) frame rate compatibility so VRR stays at 120Hz
-          #    - Low-latency next_slot(): use l/2 instead of l*3/4 (matches 120Hz SF latch, avoids +1 VSYNC
-          #      queueing delay & 3-buffer swapchain starvation sawtooth) and keep backlog cap VSYNC-aligned
-          #    - Dynamic Android ADPF (APerformanceHint) session for display threads
+          old_end = '    }, "msh-vib");\n    t.setDaemon(true);\n    t.start();\n  }\n  protected void onDestroy()'
+          new_end = (
+              '    }, "msh-vib");\n'
+              '    t.setDaemon(true);\n'
+              '    t.start();\n'
+              '  }\n'
+              '  static volatile boolean senOn, gnssOn;\n'
+              '  static int androidSensorType(int ohos) {\n'
+              '    switch (ohos) {\n'
+              '      case 1: return android.hardware.Sensor.TYPE_ACCELEROMETER;\n'
+              '      case 2: return android.hardware.Sensor.TYPE_GYROSCOPE;\n'
+              '      case 5: return android.hardware.Sensor.TYPE_LIGHT;\n'
+              '      case 6: return android.hardware.Sensor.TYPE_MAGNETIC_FIELD;\n'
+              '      case 8: return android.hardware.Sensor.TYPE_PRESSURE;\n'
+              '      case 12: return android.hardware.Sensor.TYPE_PROXIMITY;\n'
+              '      case 256: return android.hardware.Sensor.TYPE_ROTATION_VECTOR;\n'
+              '      case 257: return android.hardware.Sensor.TYPE_GRAVITY;\n'
+              '      case 258: return android.hardware.Sensor.TYPE_LINEAR_ACCELERATION;\n'
+              '      case 259: return android.hardware.Sensor.TYPE_ROTATION_VECTOR;\n'
+              '      case 261: return android.hardware.Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED;\n'
+              '      case 262: return android.hardware.Sensor.TYPE_GAME_ROTATION_VECTOR;\n'
+              '      case 263: return android.hardware.Sensor.TYPE_GYROSCOPE_UNCALIBRATED;\n'
+              '      case 277: return android.hardware.Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR;\n'
+              '      case 281: return android.hardware.Sensor.TYPE_ACCELEROMETER_UNCALIBRATED;\n'
+              '      default: return -1;\n'
+              '    }\n'
+              '  }\n'
+              '  void senStart() {\n'
+              '    synchronized (Main.class) { if (senOn) return; senOn = true; }\n'
+              '    final android.hardware.SensorManager sm = getApplicationContext().getSystemService(android.hardware.SensorManager.class);\n'
+              '    if (sm == null) return;\n'
+              '    HandlerThread ht = new HandlerThread("msh-sen-cb"); ht.start();\n'
+              '    final Handler sh = new Handler(ht.getLooper());\n'
+              '    final HashMap<Integer, android.hardware.SensorEventListener> active = new HashMap<>();\n'
+              '    Thread t = new Thread(() -> {\n'
+              '      int[] b = new int[3];\n'
+              '      while (true) {\n'
+              '        if (senNext(b) < 3) continue;\n'
+              '        final int op = b[0], ot = b[1], us = Math.max(5000, Math.min(1000000, b[2] > 0 ? b[2] : 20000));\n'
+              '        sh.post(() -> {\n'
+              '          try {\n'
+              '            if (op == 0) {\n'
+              '              for (android.hardware.SensorEventListener l : active.values()) sm.unregisterListener(l);\n'
+              '              active.clear();\n'
+              '            } else if (op == 2) {\n'
+              '              android.hardware.SensorEventListener l = active.remove(ot);\n'
+              '              if (l != null) sm.unregisterListener(l);\n'
+              '            } else if (op == 1 || op == 3) {\n'
+              '              if (op == 3 && !active.containsKey(ot)) return;\n'
+              '              android.hardware.SensorEventListener old = active.remove(ot);\n'
+              '              if (old != null) sm.unregisterListener(old);\n'
+              '              int at = androidSensorType(ot);\n'
+              '              if (at < 0) return;\n'
+              '              android.hardware.Sensor sen = sm.getDefaultSensor(at);\n'
+              '              if (sen == null) return;\n'
+              '              final float maxR = sen.getMaximumRange();\n'
+              '              android.hardware.SensorEventListener l = new android.hardware.SensorEventListener() {\n'
+              '                final float[] rm = new float[9], ori = new float[3];\n'
+              '                public void onAccuracyChanged(android.hardware.Sensor s, int a) {}\n'
+              '                public void onSensorChanged(android.hardware.SensorEvent e) {\n'
+              '                  float[] v = e.values;\n'
+              '                  if (v == null || v.length == 0) return;\n'
+              '                  if (ot == 256) {\n'
+              '                    android.hardware.SensorManager.getRotationMatrixFromVector(rm, v);\n'
+              '                    android.hardware.SensorManager.getOrientation(rm, ori);\n'
+              '                    float az = (float) Math.toDegrees(ori[0]); if (az < 0f) az += 360f;\n'
+              '                    float pi = (float) Math.toDegrees(ori[1]);\n'
+              '                    float ro = (float) Math.toDegrees(ori[2]);\n'
+              '                    senPush(ot, e.timestamp, 3, az, pi, ro, 0f, 0f, 0f);\n'
+              '                  } else if (ot == 5) {\n'
+              '                    senPush(ot, e.timestamp, 3, v[0], 0f, 0f, 0f, 0f, 0f);\n'
+              '                  } else if (ot == 12) {\n'
+              '                    float d = (v[0] < maxR && v[0] < 5f) ? 0f : 5f;\n'
+              '                    senPush(ot, e.timestamp, 1, d, 0f, 0f, 0f, 0f, 0f);\n'
+              '                  } else if (ot == 8) {\n'
+              '                    senPush(ot, e.timestamp, 1, v[0], 0f, 0f, 0f, 0f, 0f);\n'
+              '                  } else if (ot == 259 || ot == 262 || ot == 277) {\n'
+              '                    float x = v[0], y = v.length > 1 ? v[1] : 0f, z = v.length > 2 ? v[2] : 0f;\n'
+              '                    float wv = v.length > 3 ? v[3] : (float) Math.sqrt(Math.max(0.0, 1.0 - x*x - y*y - z*z));\n'
+              '                    senPush(ot, e.timestamp, 4, x, y, z, wv, 0f, 0f);\n'
+              '                  } else if (ot == 261 || ot == 263 || ot == 281) {\n'
+              '                    senPush(ot, e.timestamp, 6, v[0], v.length>1?v[1]:0f, v.length>2?v[2]:0f, v.length>3?v[3]:0f, v.length>4?v[4]:0f, v.length>5?v[5]:0f);\n'
+              '                  } else {\n'
+              '                    senPush(ot, e.timestamp, 3, v[0], v.length>1?v[1]:0f, v.length>2?v[2]:0f, 0f, 0f, 0f);\n'
+              '                  }\n'
+              '                }\n'
+              '              };\n'
+              '              if (sm.registerListener(l, sen, us, sh)) active.put(ot, l);\n'
+              '            }\n'
+              '          } catch (RuntimeException e) { android.util.Log.w("msh", "sensor: " + e); }\n'
+              '        });\n'
+              '      }\n'
+              '    }, "msh-sen");\n'
+              '    t.setDaemon(true);\n'
+              '    t.start();\n'
+              '  }\n'
+              '  static void pushAndroidLoc(android.location.Location l) {\n'
+              '    if (l == null) return;\n'
+              '    int v = (1 << 0) | (1 << 1);\n'
+              '    if (l.hasAltitude()) v |= (1 << 2);\n'
+              '    if (l.hasSpeed()) v |= (1 << 3);\n'
+              '    if (l.hasBearing()) v |= (1 << 4);\n'
+              '    if (l.hasAccuracy()) v |= (1 << 5);\n'
+              '    if (l.hasVerticalAccuracy()) v |= (1 << 6);\n'
+              '    if (l.hasSpeedAccuracy()) v |= (1 << 7);\n'
+              '    if (l.hasBearingAccuracy()) v |= (1 << 8);\n'
+              '    long tm = l.getTime(); if (tm > 0) v |= (1 << 9);\n'
+              '    long bn = l.getElapsedRealtimeNanos(); if (bn > 0) v |= (1 << 10);\n'
+              '    gnssPush(v, l.getLatitude(), l.getLongitude(), l.hasAltitude() ? l.getAltitude() : 0.0,\n'
+              '        l.hasSpeed() ? l.getSpeed() : 0f, l.hasBearing() ? l.getBearing() : 0f,\n'
+              '        l.hasAccuracy() ? l.getAccuracy() : 10f, l.hasVerticalAccuracy() ? l.getVerticalAccuracyMeters() : 0f,\n'
+              '        l.hasSpeedAccuracy() ? l.getSpeedAccuracyMetersPerSecond() : 0f,\n'
+              '        l.hasBearingAccuracy() ? l.getBearingAccuracyDegrees() : 0f, tm, bn);\n'
+              '  }\n'
+              '  void gnssStart() {\n'
+              '    synchronized (Main.class) { if (gnssOn) return; gnssOn = true; }\n'
+              '    final android.content.Context app = getApplicationContext();\n'
+              '    final android.location.LocationManager lm = app.getSystemService(android.location.LocationManager.class);\n'
+              '    if (lm == null) return;\n'
+              '    HandlerThread ht = new HandlerThread("msh-gnss-cb"); ht.start();\n'
+              '    final Looper lp = ht.getLooper();\n'
+              '    final Handler gh = new Handler(lp);\n'
+              '    final android.location.LocationListener ll = new android.location.LocationListener() {\n'
+              '      public void onLocationChanged(android.location.Location l) { pushAndroidLoc(l); }\n'
+              '      public void onProviderEnabled(String p) {}\n'
+              '      public void onProviderDisabled(String p) {}\n'
+              '    };\n'
+              '    Thread t = new Thread(() -> {\n'
+              '      int[] b = new int[2];\n'
+              '      while (true) {\n'
+              '        if (gnssNext(b) < 2) continue;\n'
+              '        final int op = b[0];\n'
+              '        final long ms = Math.max(500L, Math.min(60000L, b[1] > 0 ? b[1] : 1000L));\n'
+              '        gh.post(() -> {\n'
+              '          try {\n'
+              '            lm.removeUpdates(ll);\n'
+              '            if (op == 0) return;\n'
+              '            if (app.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED &&\n'
+              '                app.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {\n'
+              '              android.util.Log.w("msh", "gnss: missing location permission");\n'
+              '              return;\n'
+              '            }\n'
+              '            android.location.Location best = null;\n'
+              '            String[] provs = new String[]{"fused", android.location.LocationManager.GPS_PROVIDER, android.location.LocationManager.NETWORK_PROVIDER};\n'
+              '            for (String pr : provs) {\n'
+              '              try {\n'
+              '                android.location.Location k = lm.getLastKnownLocation(pr);\n'
+              '                if (k != null && (best == null || k.getTime() > best.getTime())) best = k;\n'
+              '              } catch (Exception ignored) {}\n'
+              '            }\n'
+              '            if (best != null) pushAndroidLoc(best);\n'
+              '            int reg = 0;\n'
+              '            for (String pr : provs) {\n'
+              '              try {\n'
+              '                if (lm.getAllProviders().contains(pr)) {\n'
+              '                  lm.requestLocationUpdates(pr, ms, 0f, ll, lp);\n'
+              '                  reg++;\n'
+              '                }\n'
+              '              } catch (Exception ignored) {}\n'
+              '            }\n'
+              '            android.util.Log.i("msh", "gnss active on " + reg + " providers (" + ms + "ms)");\n'
+              '          } catch (SecurityException | RuntimeException e) { android.util.Log.w("msh", "gnss: " + e); }\n'
+              '        });\n'
+              '      }\n'
+              '    }, "msh-gnss");\n'
+              '    t.setDaemon(true);\n'
+              '    t.start();\n'
+              '  }\n'
+              '  protected void onDestroy()'
+          )
+          assert s.count(old_end) == 1, "Main.java vibStart end anchor missing"
+          p.write_text(s.replace(old_end, new_end, 1))
+
+          # ---- 7. native/screen.cc: FIXED_SOURCE=1, low-latency next_slot, ADPF, Sensor + GNSS bridges ----
           sc = Path("native/screen.cc")
           t = sc.read_text()
+
+          old_inc = '#include "vib.h"'
+          new_inc = '#include "vib.h"\n#include "sensor.h"\n#include "gnss.h"'
+          assert t.count(old_inc) == 1, "screen.cc vib.h include anchor missing"
+          t = t.replace(old_inc, new_inc, 1)
 
           old_fr = "ASurfaceTransaction_setFrameRate(t,s,(float)(pace?pace:HZ),0);"
           new_fr = "ASurfaceTransaction_setFrameRate(t,s,(float)(pace?pace:HZ),1);"
@@ -190,9 +1029,62 @@ jobs:
           )
           assert t.count(old_show_end) == 1, "screen.cc show end anchor missing"
           t = t.replace(old_show_end, new_show_end, 1)
+
+          old_vib_serve = "static void vib_serve(int s){ __atomic_add_fetch(&vib_conns,1,__ATOMIC_ACQ_REL); VibMsg q; for(;;){ iovec v={&q,sizeof q}; msghdr h; memset(&h,0,sizeof h); h.iov=&v; h.iovlen=1; ssize_t r; do r=recvmsg(s,&h,0x40000000); while(r<0&&*__errno()==4); if(r<(ssize_t)sizeof q)break; vib_push(q); } if(__atomic_sub_fetch(&vib_conns,1,__ATOMIC_ACQ_REL)==0){ VibMsg stop; memset(&stop,0,sizeof stop); stop.op=VIB_STOP; vib_push(stop); } }"
+          new_vib_serve = old_vib_serve + (
+              "\n// ---- sensors (D_SENSOR) ----\n"
+              "static Lk sen_l; static int sen_fd=-1; static SenCmd sen_q[64]; static u32 sen_w,sen_r;\n"
+              "static void sen_cmd_push(const SenCmd&c){ sen_l.lock(); sen_q[sen_w&63]=c; __atomic_add_fetch(&sen_w,1,__ATOMIC_RELEASE); sen_l.unlock(); syscall(98,&sen_w,129,1,nullptr,nullptr,0); }\n"
+              "static void sen_serve(int s){ sen_l.lock(); sen_fd=s; sen_l.unlock(); LOG(\"sensor VDI connected\"); SenCmd c; for(;;){ iovec v={&c,sizeof c}; msghdr h; memset(&h,0,sizeof h); h.iov=&v; h.iovlen=1; ssize_t r; do r=recvmsg(s,&h,0x40000000); while(r<0&&*__errno()==4); if(r<(ssize_t)sizeof c)break; sen_cmd_push(c); } sen_l.lock(); if(sen_fd==s)sen_fd=-1; sen_l.unlock(); SenCmd clr={SEN_CLEAR,0,0}; sen_cmd_push(clr); }\n"
+              "// ---- gnss (D_GNSS) ----\n"
+              "static Lk gnss_l; static int gnss_fd=-1; static GnssCmd gnss_last; static u32 gnss_seq,gnss_seen;\n"
+              "static void gnss_cmd_push(const GnssCmd&c){ gnss_l.lock(); gnss_last=c; __atomic_add_fetch(&gnss_seq,1,__ATOMIC_RELEASE); gnss_l.unlock(); syscall(98,&gnss_seq,129,1,nullptr,nullptr,0); }\n"
+              "static void gnss_serve(int s){ gnss_l.lock(); gnss_fd=s; gnss_l.unlock(); LOG(\"GNSS vendor connected\"); GnssCmd c; for(;;){ iovec v={&c,sizeof c}; msghdr h; memset(&h,0,sizeof h); h.iov=&v; h.iovlen=1; ssize_t r; do r=recvmsg(s,&h,0x40000000); while(r<0&&*__errno()==4); if(r<(ssize_t)sizeof c)break; gnss_cmd_push(c); } gnss_l.lock(); if(gnss_fd==s)gnss_fd=-1; gnss_l.unlock(); GnssCmd stp={GNSS_STOP,0}; gnss_cmd_push(stp); }"
+          )
+          assert t.count(old_vib_serve) == 1, "screen.cc vib_serve anchor missing"
+          t = t.replace(old_vib_serve, new_vib_serve, 1)
+
+          old_disp_vib = "else if(m->type==D_VIBRATOR){ for(int i=0;i<n;i++)close(fds[i]); vib_serve(s); break; }"
+          new_disp_vib = (
+              "else if(m->type==D_VIBRATOR){ for(int i=0;i<n;i++)close(fds[i]); vib_serve(s); break; } "
+              "else if(m->type==D_SENSOR){ for(int i=0;i<n;i++)close(fds[i]); sen_serve(s); break; } "
+              "else if(m->type==D_GNSS){ for(int i=0;i<n;i++)close(fds[i]); gnss_serve(s); break; }"
+          )
+          assert t.count(old_disp_vib) == 1, "screen.cc serve D_VIBRATOR anchor missing"
+          t = t.replace(old_disp_vib, new_disp_vib, 1)
+
+          old_forget = "J void Java_moe_n4tsu_ash_Main_forget(void*,void*){ VibMsg stop; memset(&stop,0,sizeof stop); stop.op=VIB_STOP; vib_push(stop);"
+          new_forget = "J void Java_moe_n4tsu_ash_Main_forget(void*,void*){ VibMsg stop; memset(&stop,0,sizeof stop); stop.op=VIB_STOP; vib_push(stop); SenCmd sc_={SEN_CLEAR,0,0}; sen_cmd_push(sc_); GnssCmd gc_={GNSS_STOP,0}; gnss_cmd_push(gc_);"
+          assert t.count(old_forget) == 1, "screen.cc forget anchor missing"
+          t = t.replace(old_forget, new_forget, 1)
+
+          t += (
+              "\nJ int Java_moe_n4tsu_ash_Main_senNext(void**env,void*,void*out){\n"
+              "  u32 w=__atomic_load_n(&sen_w,__ATOMIC_ACQUIRE);\n"
+              "  while(w==sen_r){ syscall(98,&sen_w,128,w,nullptr,nullptr,0); w=__atomic_load_n(&sen_w,__ATOMIC_ACQUIRE); }\n"
+              "  sen_l.lock(); if(w-sen_r>64)sen_r=w-64; SenCmd c=sen_q[sen_r++&63]; sen_l.unlock();\n"
+              "  if(!out)return 0; int b[3]={(int)c.op,c.ohos_type,(int)c.period_us};\n"
+              "  ((void(*)(void*,void*,int,int,const int*))((void**)*env)[211])(env,out,0,3,b); return 3;\n"
+              "}\n"
+              "J void Java_moe_n4tsu_ash_Main_senPush(void*,void*,int type,long ts,int count,float v0,float v1,float v2,float v3,float v4,float v5){\n"
+              "  SenEvt e={type,count,(i64_)ts,{v0,v1,v2,v3,v4,v5}}; iovec iv={&e,sizeof e}; msghdr h; memset(&h,0,sizeof h); h.iov=&iv; h.iovlen=1;\n"
+              "  sen_l.lock(); int fd=sen_fd; if(fd>=0)sendmsg(fd,&h,0x4040); sen_l.unlock();\n"
+              "}\n"
+              "J int Java_moe_n4tsu_ash_Main_gnssNext(void**env,void*,void*out){\n"
+              "  u32 cur=__atomic_load_n(&gnss_seq,__ATOMIC_ACQUIRE);\n"
+              "  while(cur==gnss_seen){ syscall(98,&gnss_seq,128,cur,nullptr,nullptr,0); cur=__atomic_load_n(&gnss_seq,__ATOMIC_ACQUIRE); }\n"
+              "  gnss_l.lock(); GnssCmd c=gnss_last; gnss_seen=__atomic_load_n(&gnss_seq,__ATOMIC_ACQUIRE); gnss_l.unlock();\n"
+              "  if(!out)return 0; int b[2]={(int)c.op,(int)c.interval_ms};\n"
+              "  ((void(*)(void*,void*,int,int,const int*))((void**)*env)[211])(env,out,0,2,b); return 2;\n"
+              "}\n"
+              "J void Java_moe_n4tsu_ash_Main_gnssPush(void*,void*,int val,double lat,double lon,double alt,float spd,float brg,float hAcc,float vAcc,float sAcc,float bAcc,long timeMs,long bootNs){\n"
+              "  GnssFix fx={(u32)val,0u,lat,lon,alt,spd,brg,hAcc,vAcc,sAcc,bAcc,(i64_)timeMs,(u64)bootNs}; iovec iv={&fx,sizeof fx}; msghdr h; memset(&h,0,sizeof h); h.iov=&iv; h.iovlen=1;\n"
+              "  gnss_l.lock(); int fd=gnss_fd; if(fd>=0)sendmsg(fd,&h,0x4040); gnss_l.unlock();\n"
+              "}\n"
+          )
           sc.write_text(t)
 
-          # 3. drivers/vulkan/blur.h: step downscale threshold from sigma/s>=8 to >=5 (Nyquist-safe, ~4-6x less blur work)
+          # ---- 8. drivers/vulkan/blur.h: Nyquist-safe downscale sigma/s>=5 ----
           bh = Path("drivers/vulkan/blur.h")
           bt = bh.read_text()
           old_bh = "static u32 small(u32 n,float sigma){ u32 s=1; while(sigma/s>=8&&s<32)s*=2;"
@@ -200,21 +1092,21 @@ jobs:
           assert bt.count(old_bh) == 1, "blur.h small() anchor missing"
           bh.write_text(bt.replace(old_bh, new_bh, 1))
 
-          # 4. Default GPU clock floor 55% (verified accepted on SM8975; editable at /vendor/etc/gpu_floor)
+          # ---- 9. Default GPU clock floor 55% ----
           Path("overlay/vendor_etc/gpu_floor").write_text("55\n")
 
-          # 5. Bump versionCode/versionName to distinguish fused optimized build
+          # ---- 10. Bump versionCode/versionName ----
           gr = Path("app/build.gradle.kts")
           gt = gr.read_text()
           old_ver = 'versionCode = 2; versionName = "0.2.0"'
-          new_ver = 'versionCode = 4; versionName = "0.2.0-a850-opt2"'
+          new_ver = 'versionCode = 5; versionName = "0.2.0-a850-opt3"'
           assert gt.count(old_ver) == 1, "build.gradle.kts version anchor missing"
           gr.write_text(gt.replace(old_ver, new_ver, 1))
 
-          print("Applied Honor 120Hz + Auto HGM 120Hz + low-latency next_slot + ADPF + blur + version patches")
+          print("Applied ALL patches: Honor 120Hz + Auto HGM 120Hz + ADPF + blur + Motion Sensors (15) + GPS/GNSS")
           PY
 
-      - name: Build sysroot, runtime, drivers, native, and security chip
+      - name: Build sysroot, runtime, drivers (incl. Sensor & GNSS), native, and security chip
         working-directory: ${{ runner.temp }}/droidmony
         run: |
           sh tools/sysroot.sh
@@ -224,6 +1116,7 @@ jobs:
           wait $R && wait $D && wait $N
           sh chip/build.sh
           sudo chown -R "$USER" build/chip
+          ls -lh build/vendor/lib64/libhdi_sensor_impl.z.so build/vendor/lib64/vendorGnssAdapter.so
 
       - name: Fetch Mesa, apply Adreno 850v2 + default sysmem patches, and build Turnip + Zink GLES
         working-directory: ${{ runner.temp }}/droidmony
@@ -296,18 +1189,23 @@ jobs:
         run: |
           if [ -n "$DROIDMONY_KEY_B64" ]; then
             mkdir -p build
-            printf '%s' "$DROIDMONY_KEY_B64" | base64 -d > build/debug.jks
+            printf '%s' "$DROIDMONY_KEY_B64" | tr -d '[:space:]' | base64 -d > build/debug.jks
+            if ! keytool -list -keystore build/debug.jks -storepass android -alias msh >/dev/null 2>&1; then
+              OLD=$(keytool -list -keystore build/debug.jks -storepass android | awk -F, '/PrivateKeyEntry/{print $1; exit}')
+              [ -n "$OLD" ] && keytool -changealias -keystore build/debug.jks -storepass android -alias "$OLD" -destalias msh
+            fi
+            keytool -list -keystore build/debug.jks -storepass android -alias msh
             echo "Using reusable signing key from DROIDMONY_KEY_B64 secret"
           else
-            echo "No DROIDMONY_KEY_B64 secret set; build.sh will generate build/debug.jks"
+            echo "No DROIDMONY_KEY_B64 secret set; build.sh will generate ephemeral build/debug.jks"
           fi
 
-      - name: Build Droidmony 0.2.0 Fused Optimized APK
+      - name: Build Droidmony 0.2.0 Full Optimized APK
         working-directory: ${{ runner.temp }}/droidmony
         run: |
           sh build.sh
           mkdir -p "$GITHUB_WORKSPACE/out"
-          cp build/droidmony.apk "$GITHUB_WORKSPACE/out/droidmony-0.2.0-a850-opt2.apk"
+          cp build/droidmony.apk "$GITHUB_WORKSPACE/out/droidmony-0.2.0-a850-opt3.apk"
           cp build/vulkan.tu.so "$GITHUB_WORKSPACE/out/vulkan.tu.so"
           ls -lh "$GITHUB_WORKSPACE/out/"
           sha256sum "$GITHUB_WORKSPACE/out/"* | tee "$GITHUB_WORKSPACE/out/build-info.txt"
@@ -317,9 +1215,9 @@ jobs:
       - name: Upload APK and driver artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: droidmony-0.2.0-a850-opt2
+          name: droidmony-0.2.0-a850-opt3
           path: |
-            out/droidmony-0.2.0-a850-opt2.apk
+            out/droidmony-0.2.0-a850-opt3.apk
             out/vulkan.tu.so
             out/build-info.txt
           retention-days: 7
