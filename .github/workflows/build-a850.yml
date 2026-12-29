@@ -2,6 +2,9 @@ name: Build Droidmony Adreno 850 Turnip
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-a850.yml"
 
 permissions:
   contents: read
@@ -17,7 +20,8 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
-            clang lld llvm bison flex python3-venv patch git binutils
+            clang lld llvm bison flex glslang-tools spirv-tools pkg-config \
+            libelf-dev zlib1g-dev libdrm-dev python3-venv patch git binutils
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install -q \
             meson==1.13.1 ninja==1.13.2 mako==1.4.3 pyyaml==6.0.5 packaging==26.4
@@ -26,6 +30,7 @@ jobs:
           [ -n "$LLD" ] || LLD=$(command -v ld.lld)
           echo "LLD=$LLD" >> "$GITHUB_ENV"
           clang --version | head -1
+          glslangValidator --version | head -1
           echo "LLD=$LLD"
 
       - name: Fetch Droidmony and Banners-Turnip (pinned commits)
@@ -84,7 +89,11 @@ jobs:
         working-directory: ${{ runner.temp }}/droidmony
         run: |
           sed -i 's|ls -la "$O/vulkan.tu.so".*|ls -la "$O/vulkan.tu.so"|' drivers/mesa/mesa.sh
-          MESA="$RUNNER_TEMP/mesa-git" sh drivers/mesa/mesa.sh vulkan
+          MESA="$RUNNER_TEMP/mesa-git" sh drivers/mesa/mesa.sh vulkan || {
+            echo "=== setup.log (tail) ==="; tail -n 60 build/mesa/setup.log 2>/dev/null || true
+            echo "=== link.log (tail) ==="; tail -n 60 build/mesa/link.log 2>/dev/null || true
+            exit 1
+          }
 
           echo "=== Verify output binary ==="
           test -s build/vulkan.tu.so
