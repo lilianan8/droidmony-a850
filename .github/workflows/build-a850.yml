@@ -1,0 +1,115 @@
+name: Build Droidmony Adreno 850 Turnip
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-vulkan-tu:
+    name: Build vulkan.tu.so (Adreno 850v2 / 0x44051431)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            clang lld llvm bison flex python3-venv patch git binutils
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/pip" install -q \
+            meson==1.13.1 ninja==1.13.2 mako==1.4.3 pyyaml==6.0.5 packaging==26.4
+          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
+          LLD=$(ls "$HOME"/.rustup/toolchains/*/lib/rustlib/*/bin/rust-lld 2>/dev/null | head -1 || true)
+          [ -n "$LLD" ] || LLD=$(command -v ld.lld)
+          echo "LLD=$LLD" >> "$GITHUB_ENV"
+          clang --version | head -1
+          echo "LLD=$LLD"
+
+      - name: Fetch Droidmony and Banners-Turnip (pinned commits)
+        run: |
+          git init -q "$RUNNER_TEMP/droidmony"
+          git -C "$RUNNER_TEMP/droidmony" remote add origin https://github.com/NarYuki/Droidmony.git
+          git -C "$RUNNER_TEMP/droidmony" fetch -q --depth 1 origin 9a6bdf2d1982dfc5a84f8d3e84db0d6e75bb5648
+          git -C "$RUNNER_TEMP/droidmony" checkout -q 9a6bdf2d1982dfc5a84f8d3e84db0d6e75bb5648
+
+          git init -q "$RUNNER_TEMP/bt"
+          git -C "$RUNNER_TEMP/bt" remote add origin https://github.com/The412Banner/Banners-Turnip.git
+          git -C "$RUNNER_TEMP/bt" fetch -q --depth 1 origin 89aedf49306f7e71f028bf8224e3f29b5c971442
+          git -C "$RUNNER_TEMP/bt" checkout -q 89aedf49306f7e71f028bf8224e3f29b5c971442
+
+      - name: Build HarmonyOS aarch64 musl sysroot
+        working-directory: ${{ runner.temp }}/droidmony
+        run: sh tools/sysroot.sh
+
+      - name: Fetch Mesa and apply Droidmony + Adreno 850v2 patches
+        working-directory: ${{ runner.temp }}/droidmony
+        run: |
+          COMMIT=$(sed -n 's/.*COMMIT=\([0-9a-f]\{40\}\).*/\1/p' drivers/mesa/mesa.sh)
+          echo "Mesa commit: $COMMIT"
+
+          M="$RUNNER_TEMP/mesa-git"
+          git init -q "$M"
+          for i in 1 2 3; do
+            git -C "$M" fetch -q --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git "$COMMIT" && break
+            sleep 15
+          done
+          if ! git -C "$M" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
+            echo "Fallback to GitHub mesa-mirror..."
+            git -C "$M" fetch -q --depth 1 https://github.com/chaotic-cx/mesa-mirror.git "$COMMIT"
+          fi
+
+          W="$PWD/build/mesa"
+          mkdir -p "$W/mesa"
+          git -C "$M" archive "$COMMIT" | tar -xf - -C "$W/mesa"
+
+          echo "=== 1. Apply Droidmony mesa.patch ==="
+          patch -p1 -d "$W/mesa" < drivers/mesa/mesa.patch
+
+          echo "=== 2. Apply Adreno 850v2 (0x44051431) + A8XX patches ==="
+          BT="$RUNNER_TEMP/bt"
+          (
+            cd "$W/mesa"
+            # Run before a850.py so a850_raw_magic_regs inherits RB_RESOLVE_CR_CNTL
+            python3 "$BT/patches/one/dd/scripts/a8xx_resolve_cr_cntl.py"
+            python3 "$BT/patches/one/dd/scripts/a8xx_lrz_color_mask.py"
+            python3 "$BT/patches/a850.py"
+            patch -p1 < "$BT/patches/one/dd/lrz/0001-tu-a8xx-lrz-reset-cntl-after-flush.patch"
+            patch -p1 < "$BT/patches/a8xx-winnative/0005-tu-kgsl-Fetch-A8XX-command-streams-through-a-virtual.patch"
+          )
+
+      - name: Compile vulkan.tu.so (Turnip for HarmonyOS)
+        working-directory: ${{ runner.temp }}/droidmony
+        run: |
+          sed -i 's|ls -la "$O/vulkan.tu.so".*|ls -la "$O/vulkan.tu.so"|' drivers/mesa/mesa.sh
+          MESA="$RUNNER_TEMP/mesa-git" sh drivers/mesa/mesa.sh vulkan
+
+          echo "=== Verify output binary ==="
+          test -s build/vulkan.tu.so
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp build/vulkan.tu.so "$GITHUB_WORKSPACE/out/vulkan.tu.so"
+          ls -lh "$GITHUB_WORKSPACE/out/vulkan.tu.so"
+          sha256sum "$GITHUB_WORKSPACE/out/vulkan.tu.so" | tee "$GITHUB_WORKSPACE/out/build-info.txt"
+          readelf -d "$GITHUB_WORKSPACE/out/vulkan.tu.so" | grep NEEDED | tee -a "$GITHUB_WORKSPACE/out/build-info.txt"
+          strings "$GITHUB_WORKSPACE/out/vulkan.tu.so" | grep -F "Adreno (TM) 850" | head -n 5 | tee -a "$GITHUB_WORKSPACE/out/build-info.txt"
+
+      - name: Upload vulkan.tu.so artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vulkan-tu-a850
+          path: |
+            out/vulkan.tu.so
+            out/build-info.txt
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-logs
+          path: ${{ runner.temp }}/droidmony/build/mesa/*.log
+          retention-days: 3
+          if-no-files-found: ignore
