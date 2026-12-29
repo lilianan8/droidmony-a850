@@ -1,4 +1,4 @@
-name: Build Droidmony 0.2.0 APK (Adreno 850v2 + 120Hz)
+name: Build Droidmony 0.2.0 APK (Adreno 850v2 + 120Hz + Low-Latency Pacing)
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build Droidmony 0.2.0 + Adreno 850v2 APK
+    name: Build Droidmony 0.2.0 + Adreno 850v2 Optimized APK
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
@@ -58,13 +58,13 @@ jobs:
           git -C "$RUNNER_TEMP/bt" fetch -q --depth 1 origin 89aedf49306f7e71f028bf8224e3f29b5c971442
           git -C "$RUNNER_TEMP/bt" checkout -q 89aedf49306f7e71f028bf8224e3f29b5c971442
 
-      - name: Apply Honor 120Hz lock and GPU floor tuning to Droidmony
+      - name: Apply Honor 120Hz lock, low-latency frame pacing, ADPF, blur & version patches
         working-directory: ${{ runner.temp }}/droidmony
         run: |
           python3 - <<'PY'
           from pathlib import Path
 
-          # 1. Main.java: also set preferredDisplayModeId to the 120Hz mode (same resolution, <= 125Hz)
+          # 1. Main.java: set preferredDisplayModeId to the 120Hz mode (same resolution, <= 125Hz)
           p = Path("app/src/main/java/moe/n4tsu/ash/Main.java")
           s = p.read_text()
           old = "p.preferredRefreshRate = 120; w.setAttributes(p);"
@@ -79,20 +79,113 @@ jobs:
               "p.preferredDisplayModeId = best.getModeId(); } } "
               "w.setAttributes(p);"
           )
-          assert old in s, "Main.java preferredRefreshRate anchor missing"
+          assert s.count(old) == 1, "Main.java preferredRefreshRate anchor missing"
           p.write_text(s.replace(old, new, 1))
 
-          # 2. native/screen.cc: request FIXED_SOURCE (1) frame rate compatibility so VRR stays at 120Hz
+          # 2. native/screen.cc:
+          #    - FIXED_SOURCE (1) frame rate compatibility so VRR stays at 120Hz
+          #    - Low-latency next_slot(): use l/2 instead of l*3/4 (matches 120Hz SF latch, avoids +1 VSYNC
+          #      queueing delay & 3-buffer swapchain starvation sawtooth) and keep backlog cap VSYNC-aligned
+          #    - Dynamic Android ADPF (APerformanceHint) session for display threads
           sc = Path("native/screen.cc")
           t = sc.read_text()
-          old_sc = "ASurfaceTransaction_setFrameRate(t,s,(float)(pace?pace:HZ),0);"
-          new_sc = "ASurfaceTransaction_setFrameRate(t,s,(float)(pace?pace:HZ),1);"
-          assert old_sc in t, "native/screen.cc setFrameRate anchor missing"
-          sc.write_text(t.replace(old_sc, new_sc, 1))
 
-          # 3. Default GPU clock floor 55% (still editable at /vendor/etc/gpu_floor)
+          old_fr = "ASurfaceTransaction_setFrameRate(t,s,(float)(pace?pace:HZ),0);"
+          new_fr = "ASurfaceTransaction_setFrameRate(t,s,(float)(pace?pace:HZ),1);"
+          assert t.count(old_fr) == 1, "screen.cc setFrameRate anchor missing"
+          t = t.replace(old_fr, new_fr, 1)
+
+          old_slot = (
+              "static u64 beat_at,beat_len=8333333,slot;\n"
+              "static u64 next_slot(){ timespec x; clock_gettime(1,&x); u64 now=(u64)x.s*1000000000+(u64)x.n,"
+              "l=__atomic_load_n(&beat_len,__ATOMIC_RELAXED),b=__atomic_load_n(&beat_at,__ATOMIC_RELAXED),"
+              "at=now+l*3/4; if(!b||now>b+1000000000)return 0; u64 t=b+(at>b?(at-b+l-1)/l:0)*l; "
+              "if(t<slot+l/2)t+=l*((slot+l/2-t)/l+1); if(t>at+l*3)t=at; slot=t; return t-l/2; }"
+          )
+          new_slot = (
+              "static u64 beat_at,beat_len=8333333,slot;\n"
+              "static u64 next_slot(){ timespec x; clock_gettime(1,&x); u64 now=(u64)x.s*1000000000+(u64)x.n,"
+              "l=__atomic_load_n(&beat_len,__ATOMIC_RELAXED),b=__atomic_load_n(&beat_at,__ATOMIC_RELAXED),"
+              "at=now+l/2; if(!b||now>b+1000000000)return 0; u64 base=b+(at>b?(at-b+l-1)/l:0)*l,t=base; "
+              "if(t<slot+l/2)t+=l*((slot+l/2-t)/l+1); if(t>at+l*2)t=base; slot=t; return t-l/2; }\n"
+              "static void*(*ph_mgr)(); static void*(*ph_new)(void*,const int*,size_t,long); "
+              "static int(*ph_rep)(void*,long); static int(*ph_upd)(void*,long);\n"
+              "static void*ph_ses; static long ph_tgt; static int beat_tid,show_tid;\n"
+              "static void hint_frame(){\n"
+              "  timespec x; clock_gettime(1,&x); u64 now=(u64)x.s*1000000000+(u64)x.n;\n"
+              "  static int tried; static u64 prev;\n"
+              "  if(!tried){\n"
+              "    int bt=__atomic_load_n(&beat_tid,__ATOMIC_ACQUIRE),st=__atomic_load_n(&show_tid,__ATOMIC_ACQUIRE);\n"
+              "    if(bt&&st){\n"
+              "      tried=1;\n"
+              "      if(void*l=dlopen(\"libandroid.so\",2)){\n"
+              "        ph_mgr=(decltype(ph_mgr))dlsym(l,\"APerformanceHint_getManager\");\n"
+              "        ph_new=(decltype(ph_new))dlsym(l,\"APerformanceHint_createSession\");\n"
+              "        ph_rep=(decltype(ph_rep))dlsym(l,\"APerformanceHint_reportActualWorkDuration\");\n"
+              "        ph_upd=(decltype(ph_upd))dlsym(l,\"APerformanceHint_updateTargetWorkDuration\");\n"
+              "        if(ph_mgr&&ph_new&&ph_rep){\n"
+              "          if(void*m=ph_mgr()){\n"
+              "            int tids[2]={st,bt}; long tgt=(long)__atomic_load_n(&beat_len,__ATOMIC_RELAXED);\n"
+              "            ph_ses=ph_new(m,tids,2,tgt); ph_tgt=tgt;\n"
+              "            LOG(\"ADPF session: %s (%d,%d target %ld)\",ph_ses?\"ok\":\"none\",st,bt,tgt);\n"
+              "          }\n"
+              "        }\n"
+              "      }\n"
+              "    }\n"
+              "  }\n"
+              "  if(!ph_ses){ prev=now; return; }\n"
+              "  long tgt=(long)__atomic_load_n(&beat_len,__ATOMIC_RELAXED);\n"
+              "  if(ph_upd&&tgt>4000000&&tgt<45000000&&tgt!=ph_tgt){ ph_upd(ph_ses,tgt); ph_tgt=tgt; }\n"
+              "  u64 b=__atomic_load_n(&beat_at,__ATOMIC_RELAXED),gap=prev&&now>prev?now-prev:0; prev=now;\n"
+              "  long dur=b&&now>b&&now-b<60000000ull?(long)(now-b):tgt;\n"
+              "  if(gap>(u64)tgt+1000000&&gap<60000000ull&&(long)gap>dur)dur=(long)gap;\n"
+              "  if(dur<1000000)dur=1000000; if(dur>tgt*3)dur=tgt*3;\n"
+              "  ph_rep(ph_ses,dur);\n"
+              "}"
+          )
+          assert t.count(old_slot) == 1, "screen.cc next_slot anchor missing"
+          t = t.replace(old_slot, new_slot, 1)
+
+          old_beats = "static void*beats(void*){ quick(); ALooper_prepare(0);"
+          new_beats = "static void*beats(void*){ quick(); __atomic_store_n(&beat_tid,(int)syscall(178),__ATOMIC_RELEASE); ALooper_prepare(0);"
+          assert t.count(old_beats) == 1, "screen.cc beats anchor missing"
+          t = t.replace(old_beats, new_beats, 1)
+
+          old_show_end = (
+              "if(u64 at=next_slot())ASurfaceTransaction_setDesiredPresentTime(t,(long)at); "
+              "ASurfaceTransaction_setOnComplete(t,f,complete); ASurfaceTransaction_apply(t); "
+              "ASurfaceTransaction_delete(t); sl.unlock(); for(int i=0;i<nf;i++)if(fds[i]>=0)close(fds[i]); }"
+          )
+          new_show_end = (
+              "if(u64 at=next_slot())ASurfaceTransaction_setDesiredPresentTime(t,(long)at); "
+              "ASurfaceTransaction_setOnComplete(t,f,complete); ASurfaceTransaction_apply(t); "
+              "ASurfaceTransaction_delete(t); sl.unlock(); for(int i=0;i<nf;i++)if(fds[i]>=0)close(fds[i]); "
+              "if(!__atomic_load_n(&show_tid,__ATOMIC_RELAXED))__atomic_store_n(&show_tid,(int)syscall(178),__ATOMIC_RELEASE); hint_frame(); }"
+          )
+          assert t.count(old_show_end) == 1, "screen.cc show end anchor missing"
+          t = t.replace(old_show_end, new_show_end, 1)
+          sc.write_text(t)
+
+          # 3. drivers/vulkan/blur.h: step downscale threshold from sigma/s>=8 to >=5 (Nyquist-safe, ~4-6x less blur work)
+          bh = Path("drivers/vulkan/blur.h")
+          bt = bh.read_text()
+          old_bh = "static u32 small(u32 n,float sigma){ u32 s=1; while(sigma/s>=8&&s<32)s*=2;"
+          new_bh = "static u32 small(u32 n,float sigma){ u32 s=1; while(sigma/s>=5&&s<32)s*=2;"
+          assert bt.count(old_bh) == 1, "blur.h small() anchor missing"
+          bh.write_text(bt.replace(old_bh, new_bh, 1))
+
+          # 4. Default GPU clock floor 55% (verified accepted on SM8975; editable at /vendor/etc/gpu_floor)
           Path("overlay/vendor_etc/gpu_floor").write_text("55\n")
-          print("Applied Honor 120Hz lock + 55% default gpu_floor")
+
+          # 5. Bump versionCode/versionName to distinguish optimized build
+          gr = Path("app/build.gradle.kts")
+          gt = gr.read_text()
+          old_ver = 'versionCode = 2; versionName = "0.2.0"'
+          new_ver = 'versionCode = 3; versionName = "0.2.0-a850-opt"'
+          assert gt.count(old_ver) == 1, "build.gradle.kts version anchor missing"
+          gr.write_text(gt.replace(old_ver, new_ver, 1))
+
+          print("Applied Honor 120Hz + low-latency next_slot + ADPF + blur + version patches")
           PY
 
       - name: Build sysroot, runtime, drivers, native, and security chip
@@ -106,7 +199,7 @@ jobs:
           sh chip/build.sh
           sudo chown -R "$USER" build/chip
 
-      - name: Fetch Mesa, apply Adreno 850v2 patches, and build Turnip + Zink GLES
+      - name: Fetch Mesa, apply Adreno 850v2 + default sysmem patches, and build Turnip + Zink GLES
         working-directory: ${{ runner.temp }}/droidmony
         run: |
           COMMIT=$(sed -n 's/.*COMMIT=\([0-9a-f]\{40\}\).*/\1/p' drivers/mesa/mesa.sh)
@@ -124,6 +217,31 @@ jobs:
           mkdir -p "$W/mesa"
           git -C "$M" archive "$COMMIT" | tar -xf - -C "$W/mesa"
           patch -p1 -d "$W/mesa" < drivers/mesa/mesa.patch
+
+          # Extend Droidmony's default sysmem render mode to Adreno 850 (0x440514xx) as well as Adreno 830
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("build/mesa/mesa/src/freedreno/vulkan/tu_cmd_buffer.cc")
+          s = p.read_text()
+          old = (
+              '   if ((cmd->device->physical_device->dev_id.chip_id & 0xffffff00) == 0x44050000 &&\n'
+              '       !TU_DEBUG(GMEM)) {\n'
+              '      cmd->state.rp.force_render_mode_reason = "Adreno 830";\n'
+              '      return true;\n'
+              '   }'
+          )
+          new = (
+              '   if (((cmd->device->physical_device->dev_id.chip_id & 0xffffff00) == 0x44050000 ||\n'
+              '        (cmd->device->physical_device->dev_id.chip_id & 0xffffff00) == 0x44051400) &&\n'
+              '       !TU_DEBUG(GMEM)) {\n'
+              '      cmd->state.rp.force_render_mode_reason = "Adreno 830/850";\n'
+              '      return true;\n'
+              '   }'
+          )
+          assert s.count(old) == 1, "tu_cmd_buffer.cc Adreno 830 sysmem anchor missing"
+          p.write_text(s.replace(old, new, 1))
+          print("Enabled default sysmem for Adreno 850 (overrideable via TU_DEBUG=gmem)")
+          PY
 
           BT="$RUNNER_TEMP/bt"
           (
@@ -144,23 +262,37 @@ jobs:
           # Skip Mali PanVK (not needed on Snapdragon SM8975; saves ~15 min)
           touch build/vulkan.mali.so
 
-      - name: Build Droidmony 0.2.0 APK
+      - name: Restore optional reusable signing key from repository secret
+        working-directory: ${{ runner.temp }}/droidmony
+        env:
+          DROIDMONY_KEY_B64: ${{ secrets.DROIDMONY_KEY_B64 }}
+        run: |
+          if [ -n "$DROIDMONY_KEY_B64" ]; then
+            mkdir -p build
+            printf '%s' "$DROIDMONY_KEY_B64" | base64 -d > build/debug.jks
+            echo "Using reusable signing key from DROIDMONY_KEY_B64 secret"
+          else
+            echo "No DROIDMONY_KEY_B64 secret set; build.sh will generate build/debug.jks"
+          fi
+
+      - name: Build Droidmony 0.2.0 Optimized APK
         working-directory: ${{ runner.temp }}/droidmony
         run: |
           sh build.sh
           mkdir -p "$GITHUB_WORKSPACE/out"
-          cp build/droidmony.apk "$GITHUB_WORKSPACE/out/droidmony-0.2.0-a850.apk"
+          cp build/droidmony.apk "$GITHUB_WORKSPACE/out/droidmony-0.2.0-a850-opt.apk"
           cp build/vulkan.tu.so "$GITHUB_WORKSPACE/out/vulkan.tu.so"
           ls -lh "$GITHUB_WORKSPACE/out/"
           sha256sum "$GITHUB_WORKSPACE/out/"* | tee "$GITHUB_WORKSPACE/out/build-info.txt"
           strings "$GITHUB_WORKSPACE/out/vulkan.tu.so" | grep -F "Adreno (TM) 850" | head -n 5 | tee -a "$GITHUB_WORKSPACE/out/build-info.txt"
+          (strings "$GITHUB_WORKSPACE/out/vulkan.tu.so" | grep -F "Adreno 830/850" | head -n 2 || true) | tee -a "$GITHUB_WORKSPACE/out/build-info.txt"
 
       - name: Upload APK and driver artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: droidmony-0.2.0-a850
+          name: droidmony-0.2.0-a850-opt
           path: |
-            out/droidmony-0.2.0-a850.apk
+            out/droidmony-0.2.0-a850-opt.apk
             out/vulkan.tu.so
             out/build-info.txt
           retention-days: 7
@@ -170,7 +302,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: build-020-logs
+          name: build-020-opt-logs
           path: ${{ runner.temp }}/droidmony/build/mesa/*.log
           retention-days: 3
           if-no-files-found: ignore
