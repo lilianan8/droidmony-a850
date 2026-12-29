@@ -934,7 +934,7 @@ jobs:
               '              } catch (Exception ignored) {}\n'
               '            }\n'
               '            android.util.Log.i("msh", "gnss active on " + reg + " providers (" + ms + "ms)");\n'
-              '          } catch (RuntimeException e) { android.util.Log.w("msh", "gnss: " + e); }
+              '          } catch (RuntimeException e) { android.util.Log.w("msh", "gnss: " + e); }\n'
               '        });\n'
               '      }\n'
               '    }, "msh-gnss");\n'
